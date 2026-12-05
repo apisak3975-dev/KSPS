@@ -2685,13 +2685,36 @@
   let slideshowTimer_ = null;
   let slideshowItems_ = [];
 
-  function call(name, ...args) {
-    return new Promise((resolve, reject) => {
-      google.script.run
-        .withSuccessHandler(resolve)
-        .withFailureHandler(e => reject(e))
-        [name](...args);
-    });
+  // URL ของ Cloudflare Worker สำหรับเชื่อมต่อ Apps Script API
+  const API_URL = 'https://SET-WORKER-URL-HERE.workers.dev';
+
+  async function call(name, ...args) {
+    if (!API_URL || API_URL.includes('SET-WORKER-URL-HERE')) {
+      throw new Error('ยังไม่ได้กำหนด URL ของระบบ API กรุณาติดต่อผู้ดูแล');
+    }
+
+    let response;
+    try {
+      response = await fetch(API_URL, {
+        method: 'POST',
+        // text/plain ทำให้ Browser ส่วนใหญ่ส่งคำขอแบบ CORS simple request
+        // Worker จะส่งต่อ JSON ไปยัง Apps Script ฝั่งเซิร์ฟเวอร์
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ functionName: name, args: args }),
+        cache: 'no-store'
+      });
+    } catch (networkError) {
+      throw new Error('เชื่อมต่อเซิร์ฟเวอร์ API ไม่สำเร็จ กรุณาตรวจสอบ URL หรืออินเทอร์เน็ต');
+    }
+
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload) {
+      throw new Error((payload && payload.error) || ('API ตอบกลับผิดพลาด (' + response.status + ')'));
+    }
+    if (!payload.ok) {
+      throw new Error(payload.error || 'ระบบหลังบ้านแจ้งข้อผิดพลาด');
+    }
+    return payload.result;
   }
 
   function toast(msg) {
@@ -5203,16 +5226,13 @@
     await loadHome();
 
     try {
-      google.script.url.getLocation(function(location) {
-        const albumId =
-          location &&
-          location.parameter &&
-          String(location.parameter.album || '').trim();
+      const albumId = String(
+        new URLSearchParams(window.location.search).get('album') || ''
+      ).trim();
 
-        if (albumId) {
-          setTimeout(() => openActivity(albumId), 120);
-        }
-      });
+      if (albumId) {
+        setTimeout(() => openActivity(albumId), 120);
+      }
     } catch(e) {
       // หากอ่านพารามิเตอร์ URL ไม่ได้ ให้ใช้งานหน้าแรกตามปกติ
     }

@@ -17,6 +17,69 @@ function doGet(e) {
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
+/**
+ * JSON API endpoint สำหรับหน้า GitHub Pages
+ * คงฟังก์ชันและข้อมูลเดิมทั้งหมดไว้ ใช้ allowlist จำกัดชื่อฟังก์ชันที่เรียกได้
+ */
+function doPost(e) {
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const functionName = String(body.functionName || '');
+    const args = Array.isArray(body.args) ? body.args : [];
+
+    const handlers = {
+      getPublicUploadTargets: getPublicUploadTargets,
+      uploadPublicActivityImage: uploadPublicActivityImage,
+      createPublicYearFolder: createPublicYearFolder,
+      createPublicActivityFolder: createPublicActivityFolder,
+      forceSync: forceSync,
+      getPublicData: getPublicData,
+      getDriveStatus: getDriveStatus,
+      getActivityCovers: getActivityCovers,
+      getActivityImageCounts: getActivityImageCounts,
+      searchActivities: searchActivities,
+      renameActivityPublic: renameActivityPublic,
+      getActivity: getActivity,
+      getActivityFolderContents: getActivityFolderContents,
+      setAlbumCover: setAlbumCover,
+      resetAlbumCover: resetAlbumCover,
+      createImageZip: createImageZip,
+      createJpgDownload: createJpgDownload,
+      reportImage: reportImage,
+      adminLogin: adminLogin,
+      adminLogout: adminLogout,
+      getAutoDeleteSettings: getAutoDeleteSettings,
+      saveAutoDeleteSettings: saveAutoDeleteSettings,
+      changeAdminPassword: changeAdminPassword,
+      diagnoseDrive: diagnoseDrive,
+      getAdminReports: getAdminReports,
+      deleteReportedImages: deleteReportedImages,
+      restoreReportedImages: restoreReportedImages,
+      deleteCompletedReportHistory: deleteCompletedReportHistory,
+      rejectReports: rejectReports
+    };
+
+    const handler = handlers[functionName];
+    if (typeof handler !== 'function') {
+      throw new Error('ไม่อนุญาตให้เรียก API: ' + functionName);
+    }
+
+    const result = handler.apply(null, args);
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true, result: result }))
+      .setMimeType(ContentService.MimeType.JSON);
+
+  } catch (error) {
+    return ContentService
+      .createTextOutput(JSON.stringify({
+        ok: false,
+        error: String((error && error.message) || error || 'Unknown error')
+      }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+
 /** รันครั้งเดียวหลังวางโค้ด: สร้าง Google Sheet สำหรับระบบแจ้งลบ */
 function setupSystem() {
   const props = PropertiesService.getScriptProperties();
