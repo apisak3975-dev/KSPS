@@ -1,0 +1,2607 @@
+const CONFIG = {
+  // ใส่ ID ของโฟลเดอร์ที่เก็บโฟลเดอร์ปี เช่น "ภาพกิจกรรม สพ 63", "ภาพกิจกรรม สพ 64" ...
+  // ถ้าโฟลเดอร์ปีอยู่ตรง My Drive ให้ใช้ "MY_DRIVE_ROOT"
+  ROOT_FOLDER_ID: '1kYvJ2edNqPqvXD8PEhfZXJo4MgcdfzEt',
+
+  SHEET_NAME: 'รายงานภาพไม่เหมาะสม',
+  CACHE_SECONDS: 120,
+  MAX_LATEST: 3,
+  ADMIN_SESSION_SECONDS: 21600,
+  IMAGE_THUMB_SIZE: 'w1000'
+};
+
+function doGet(e) {
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('คลังภาพกิจกรรม | โรงเรียนคลองพนสฤษดิ์พิทยา')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/** รันครั้งเดียวหลังวางโค้ด: สร้าง Google Sheet สำหรับระบบแจ้งลบ */
+function setupSystem() {
+  const props = PropertiesService.getScriptProperties();
+  let reportSheetId = String(
+    props.getProperty('REPORT_SHEET_ID') || ''
+  ).trim();
+
+  // ป้องกันกรณี REPORT_SHEET_ID ถูกตั้งผิดเป็น ROOT_FOLDER_ID
+  // เพราะ ROOT_FOLDER_ID เป็น Google Drive Folder ไม่ใช่ Google Spreadsheet
+  if (reportSheetId === String(CONFIG.ROOT_FOLDER_ID)) {
+    reportSheetId = '';
+    props.deleteProperty('REPORT_SHEET_ID');
+  }
+
+  // ถ้ามี REPORT_SHEET_ID อยู่แล้ว ให้ตรวจสอบว่าเปิดเป็น Spreadsheet ได้จริง
+  if (reportSheetId) {
+    try {
+      const existing = SpreadsheetApp.openById(reportSheetId);
+      let sh = existing.getSheetByName(CONFIG.SHEET_NAME);
+
+      if (!sh) {
+        sh = existing.getSheets()[0];
+        try {
+          sh.setName(CONFIG.SHEET_NAME);
+        } catch (e) {}
+      }
+
+      if (sh.getLastRow() === 0) {
+        sh.appendRow([
+          'Report ID','Timestamp','File ID','File Name','Activity','Year',
+          'Reason','Reporter','Status','Reviewed At','Reviewed By'
+        ]);
+        sh.setFrozenRows(1);
+      }
+
+    } catch (err) {
+      // ถ้ารหัสเดิมใช้ไม่ได้ ให้สร้าง Spreadsheet สำหรับระบบรายงานใหม่
+      reportSheetId = '';
+      props.deleteProperty('REPORT_SHEET_ID');
+    }
+  }
+
+  if (!reportSheetId) {
+    const ss = SpreadsheetApp.create(
+      'คลังภาพกิจกรรม - รายงานภาพไม่เหมาะสม'
+    );
+
+    const sh = ss.getSheets()[0];
+
+    try {
+      sh.setName(CONFIG.SHEET_NAME);
+    } catch (e) {}
+
+    sh.getRange(1, 1, 1, 11).setValues([[
+      'Report ID','Timestamp','File ID','File Name','Activity','Year',
+      'Reason','Reporter','Status','Reviewed At','Reviewed By'
+    ]]);
+
+    sh.setFrozenRows(1);
+
+    reportSheetId = ss.getId();
+    props.setProperty('REPORT_SHEET_ID', reportSheetId);
+  }
+
+  // ระบบแอดมินใช้รหัสผ่านอย่างเดียว
+  if (!props.getProperty('ADMIN_PASSWORD')) {
+    props.setProperty('ADMIN_PASSWORD', 'CHANGE_ME_NOW');
+  }
+
+  // ค่าเริ่มต้นของระบบลบอัตโนมัติ = ปิด
+  if (!props.getProperty('AUTO_DELETE_ENABLED')) {
+    props.setProperty('AUTO_DELETE_ENABLED', '0');
+  }
+
+  return {
+    reportSheetId: reportSheetId,
+    message: 'ตั้งค่าระบบรายงานเรียบร้อยแล้ว'
+  };
+}
+
+/**
+ * ตั้งรหัสแอดมินครั้งแรก
+ * แก้ค่า 2 บรรทัดด้านล่าง แล้วรันฟังก์ชันนี้ 1 ครั้ง
+ * จากนั้นควรลบ/เปลี่ยนค่าจากโค้ด
+ */
+function setAdminCredentials() {
+  const adminPassword = 'CHANGE_THIS_PASSWORD';
+
+  if (!adminPassword || adminPassword === 'CHANGE_THIS_PASSWORD') {
+    throw new Error(
+      'กรุณาแก้ค่า adminPassword ในฟังก์ชัน setAdminCredentials() ก่อนรัน'
+    );
+  }
+
+  PropertiesService.getScriptProperties().setProperty(
+    'ADMIN_PASSWORD',
+    adminPassword
+  );
+
+  return 'บันทึกรหัสผ่านผู้ดูแลแล้ว';
+}
+
+/** ล้าง cache เมื่อเพิ่ม/แก้โฟลเดอร์จำนวนมาก */
+function refreshCatalog() {
+  CacheService.getScriptCache().remove('CATALOG_V2');
+  CacheService.getScriptCache().remove('CATALOG_V8');
+  return getPublicData();
+}
+
+
+/** ตรวจสอบการเชื่อมต่อ Google Drive และโครงสร้างโฟลเดอร์ */
+function getDriveStatus() {
+  const root = getRoot_();
+  const result = {
+    rootName: root.getName(),
+    rootId: root.getId(),
+    rootIsYearFolder: extractYear_(root.getName()) > 0,
+    children: []
+  };
+
+  getChildFolderEntriesIncludingShortcuts_(root)
+    .forEach(item => {
+      result.children.push(item);
+    });
+
+  return result;
+}
+
+function getChildFolderEntriesIncludingShortcuts_(parentFolder) {
+  const result = [];
+
+  const folders = parentFolder.getFolders();
+  while (folders.hasNext()) {
+    const f = folders.next();
+
+    result.push({
+      name: f.getName(),
+      id: f.getId(),
+      isYear: extractYear_(f.getName()) > 0,
+      source: 'folder'
+    });
+  }
+
+  const files = parentFolder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+
+    if (file.getMimeType() !== SHORTCUT_MIME) continue;
+
+    try {
+      const targetMime = file.getTargetMimeType();
+      const targetId = file.getTargetId();
+
+      if (
+        targetId &&
+        targetMime === FOLDER_MIME
+      ) {
+        result.push({
+          name: file.getName(),
+          id: targetId,
+          shortcutId: file.getId(),
+          isYear: extractYear_(file.getName()) > 0,
+          source: 'shortcut'
+        });
+      }
+    } catch (err) {
+      result.push({
+        name: file.getName(),
+        id: file.getId(),
+        isYear: extractYear_(file.getName()) > 0,
+        source: 'shortcut-error'
+      });
+    }
+  }
+
+  return result;
+}
+
+function quickDriveCheck() {
+  const root = getRoot_();
+  const children = getChildFolderEntriesIncludingShortcuts_(root);
+  return {
+    rootName: root.getName(),
+    rootId: root.getId(),
+    children: children.map(x => ({
+      name: x.name,
+      id: x.id,
+      isYear: x.isYear,
+      source: x.source
+    }))
+  };
+}
+
+function diagnoseDrive() {
+  const root = getRoot_();
+  const result = {
+    rootId: root.getId(),
+    rootName: root.getName(),
+    yearFolders: [],
+    totalActivityFolders: 0,
+    totalImages: 0,
+    sampleActivities: [],
+    errors: []
+  };
+
+  try {
+    // วินิจฉัยแบบเร็ว: ไม่ไล่นับรูปทุกไฟล์ในทุกอัลบั้ม
+    // เพราะคลังภาพขนาดใหญ่จะทำให้ Apps Script ใช้เวลานานมาก
+    const yearFolders = getChildFoldersIncludingShortcuts_(root);
+
+    yearFolders.forEach(yearFolder => {
+      const yearName = yearFolder.getName();
+      if (extractYear_(yearName) <= 0) return;
+
+      const y = {
+        name: yearName,
+        id: yearFolder.getId(),
+        activities: 0,
+        images: 'ยังไม่ได้นับแบบเต็ม'
+      };
+
+      const acts = getChildFoldersIncludingShortcuts_(yearFolder);
+
+      acts.forEach(activity => {
+        const probe = findFirstImage_(activity);
+        if (!probe) return;
+
+        y.activities++;
+        result.totalActivityFolders++;
+
+        if (result.sampleActivities.length < 20) {
+          result.sampleActivities.push({
+            year: yearName,
+            activity: activity.getName(),
+            id: activity.getId(),
+            hasImages: true,
+            coverId: probe.getId()
+          });
+        }
+      });
+
+      if (y.activities > 0) {
+        result.yearFolders.push(y);
+      }
+    });
+  } catch (err) {
+    result.errors.push(String(err));
+  }
+
+  return result;
+}
+
+function forceSync() {
+  CacheService.getScriptCache().remove('CATALOG_V8');
+  return getPublicData();
+}
+
+/**
+ * ตัวเลือกเสริม:
+ * รันด้วยบัญชีเจ้าของ Drive เพื่อเปิดรูปให้ "ทุกคนที่มีลิงก์ดูได้"
+ * เหมาะสำหรับคลังภาพสาธารณะ
+ */
+function makeAllImagesPublic() {
+  const root = getRoot_();
+  let count = 0;
+
+  walkFolders_(root, function(folder) {
+    const files = folder.getFiles();
+    while (files.hasNext()) {
+      const file = files.next();
+      if (!isImage_(file)) continue;
+
+      try {
+        file.setSharing(
+          DriveApp.Access.ANYONE_WITH_LINK,
+          DriveApp.Permission.VIEW
+        );
+        count++;
+      } catch (err) {
+        // อาจถูกนโยบาย Google Workspace ของโรงเรียนบล็อก
+      }
+    }
+  });
+
+  return 'ตั้งค่าการแชร์รูปภาพแล้ว ' + count + ' ไฟล์';
+}
+
+/**
+ * โหลดข้อมูลหน้าแรก
+ * - ใช้ดัชนีปกที่มีอยู่ก่อน
+ * - ถ้าอัลบั้มใหม่ยังไม่มีในดัชนี จะตรวจเฉพาะอัลบั้มล่าสุด
+ *   แล้วใช้ไฟล์ COVER/ปก หรือรูปแรกเป็นปกให้อัตโนมัติ
+ * - บันทึกดัชนีไว้ เพื่อไม่ต้องค้น Google Drive ซ้ำทุกครั้ง
+ */
+function getPublicData() {
+  const catalog = getCatalog_();
+  const activities = applyCoverIndex_(catalog.activities);
+  const latestCount = Math.max(CONFIG.MAX_LATEST, 3);
+
+  ensureLatestCovers_(activities, latestCount);
+
+  return {
+    years: catalog.years,
+    activities: activities,
+    latest: activities.slice(0, CONFIG.MAX_LATEST),
+    webAppUrl: ScriptApp.getService().getUrl() || ''
+  };
+}
+
+/**
+ * ตั้งปกให้อัลบั้มล่าสุดที่ยังไม่มีปกในดัชนีโดยอัตโนมัติ
+ * ใช้เฉพาะอัลบั้มล่าสุดจำนวนเล็กน้อย เพื่อไม่ให้หน้าเว็บช้า
+ */
+function ensureLatestCovers_(activities, limit) {
+  const list = Array.isArray(activities) ? activities : [];
+  const max = Math.min(Number(limit) || 3, list.length);
+  if (!max) return;
+
+  const index = getCoverIndex_();
+  let changed = false;
+
+  for (let i = 0; i < max; i++) {
+    const activity = list[i];
+    const folderId = String(activity.id || '').trim();
+    if (!folderId || index[folderId]) continue;
+
+    try {
+      const folder = DriveApp.getFolderById(folderId);
+      const image = findCoverImage_(folder);
+
+      if (image) {
+        const imageId = image.getId();
+        index[folderId] = imageId;
+        activity.coverId = imageId;
+        activity.thumbUrl = thumbUrl_(imageId);
+        changed = true;
+      }
+    } catch (err) {
+      // ถ้าอัลบั้มใดอ่านไม่ได้ ให้ข้ามไปโดยไม่ทำให้ทั้งระบบล้ม
+    }
+  }
+
+  if (changed) {
+    saveCoverIndex_(index);
+  }
+}
+
+
+/**
+ * เปลี่ยนชื่ออัลบั้มแบบสาธารณะ ไม่ต้องล็อกอิน
+ * จำกัดให้เป็นโฟลเดอร์กิจกรรมที่อยู่ภายใต้โฟลเดอร์ปีของคลังนี้
+ */
+function renameActivityPublic(activityFolderId, newName) {
+  const folderId = String(activityFolderId || '').trim();
+  const name = String(newName || '').trim();
+
+  if (!folderId) throw new Error('ไม่พบรหัสอัลบั้ม');
+  if (!name) throw new Error('กรุณาระบุชื่ออัลบั้ม');
+  if (name.length > 150) throw new Error('ชื่ออัลบั้มยาวเกิน 150 ตัวอักษร');
+  if (/[\\\/]/.test(name)) {
+    throw new Error('ชื่ออัลบั้มไม่ควรมีเครื่องหมาย / หรือ \\');
+  }
+
+  const folder = DriveApp.getFolderById(folderId);
+  const root = getRoot_();
+  const parentIds = [];
+  const parents = folder.getParents();
+  while (parents.hasNext()) {
+    try { parentIds.push(parents.next().getId()); } catch (err) {}
+  }
+
+  // ต้องเป็นโฟลเดอร์กิจกรรมที่อยู่ใต้โฟลเดอร์ปีที่ระบบรองรับ
+  let valid = false;
+  for (let i = 0; i < parentIds.length; i++) {
+    try {
+      const parent = DriveApp.getFolderById(parentIds[i]);
+      const parentName = parent.getName();
+      if (extractYear_(parentName) <= 0) continue;
+
+      const yearParents = parent.getParents();
+      let underRoot = parent.getId() === root.getId();
+      while (!underRoot && yearParents.hasNext()) {
+        try {
+          if (yearParents.next().getId() === root.getId()) underRoot = true;
+        } catch (err) {}
+      }
+      if (underRoot) {
+        valid = true;
+        break;
+      }
+    } catch (err) {}
+  }
+
+  if (!valid) {
+    throw new Error('อัลบั้มนี้ไม่อยู่ในโครงสร้างคลังภาพที่ระบบอนุญาต');
+  }
+
+  const oldName = folder.getName();
+  if (oldName === name) {
+    return {
+      ok: true,
+      id: folderId,
+      oldName: oldName,
+      newName: name,
+      message: 'ชื่ออัลบั้มไม่มีการเปลี่ยนแปลง'
+    };
+  }
+
+  const siblings = folder.getParents();
+  let duplicate = false;
+  while (siblings.hasNext()) {
+    const parent = siblings.next();
+    const sameName = parent.getFoldersByName(name);
+    while (sameName.hasNext()) {
+      if (sameName.next().getId() !== folderId) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) break;
+  }
+
+  if (duplicate) {
+    throw new Error('มีอัลบั้มชื่อ “' + name + '” อยู่แล้วในโฟลเดอร์ปีเดียวกัน');
+  }
+
+  folder.setName(name);
+  CacheService.getScriptCache().remove('CATALOG_V2');
+  CacheService.getScriptCache().remove('CATALOG_V8');
+
+  return {
+    ok: true,
+    id: folderId,
+    oldName: oldName,
+    newName: name,
+    message: 'แก้ไขชื่ออัลบั้มเรียบร้อย'
+  };
+}
+
+
+/** เปลี่ยนชื่ออัลบั้มแบบสาธารณะ ไม่ต้องล็อกอิน */
+function renameActivityPublic(activityFolderId, newName) {
+  const folderId = String(activityFolderId || '').trim();
+  const name = String(newName || '').trim();
+  if (!folderId) throw new Error('ไม่พบรหัสอัลบั้ม');
+  if (!name) throw new Error('กรุณาระบุชื่ออัลบั้ม');
+  if (name.length > 150) throw new Error('ชื่ออัลบั้มยาวเกิน 150 ตัวอักษร');
+  if (/[\\\/]/.test(name)) throw new Error('ชื่ออัลบั้มไม่ควรมีเครื่องหมาย / หรือ \\');
+
+  const folder = DriveApp.getFolderById(folderId);
+  const root = getRoot_();
+  let valid = false;
+  const parents = folder.getParents();
+  while (parents.hasNext()) {
+    const parent = parents.next();
+    if (extractYear_(parent.getName()) <= 0) continue;
+    if (parent.getId() === root.getId()) {
+      valid = true;
+      break;
+    }
+    const yearParents = parent.getParents();
+    while (yearParents.hasNext()) {
+      try {
+        if (yearParents.next().getId() === root.getId()) {
+          valid = true;
+          break;
+        }
+      } catch (err) {}
+    }
+    if (valid) break;
+  }
+  if (!valid) throw new Error('อัลบั้มนี้ไม่อยู่ในโครงสร้างคลังภาพที่ระบบอนุญาต');
+
+  const oldName = folder.getName();
+  if (oldName === name) {
+    return {ok:true,id:folderId,oldName:oldName,newName:name,message:'ชื่ออัลบั้มไม่มีการเปลี่ยนแปลง'};
+  }
+
+  const siblingParents = folder.getParents();
+  while (siblingParents.hasNext()) {
+    const parent = siblingParents.next();
+    const sameName = parent.getFoldersByName(name);
+    while (sameName.hasNext()) {
+      if (sameName.next().getId() !== folderId) {
+        throw new Error('มีอัลบั้มชื่อ “' + name + '” อยู่แล้วในโฟลเดอร์เดียวกัน');
+      }
+    }
+  }
+
+  folder.setName(name);
+  CacheService.getScriptCache().remove('CATALOG_V2');
+  CacheService.getScriptCache().remove('CATALOG_V8');
+  return {ok:true,id:folderId,oldName:oldName,newName:name,message:'แก้ไขชื่ออัลบั้มเรียบร้อย'};
+}
+
+function searchActivities(query, year) {
+  const catalog = getCatalog_();
+
+  const q = String(query || '').trim().toLowerCase();
+  const y = String(year || '').trim();
+
+  const list = catalog.activities.filter(a => {
+    const matchesYear = !y || a.year === y;
+    const matchesQuery =
+      !q ||
+      a.name.toLowerCase().includes(q) ||
+      a.year.toLowerCase().includes(q);
+
+    return matchesYear && matchesQuery;
+  });
+
+  return applyCoverIndex_(list.slice(0, 200));
+}
+
+/**
+ * เติมปกจากดัชนีที่สร้างไว้แล้ว โดยไม่แตะ Google Drive
+ * ถ้าไม่มีดัชนี จะคืนข้อมูลเดิมทันที
+ */
+function getCoverIndex_() {
+  const props = PropertiesService.getScriptProperties();
+  const all = {};
+
+  // Apps Script จำกัดค่าของ Script Property แต่ละค่าไว้ที่ 9 KB
+  // จึงแบ่งดัชนีปกเป็นหลายชิ้น
+  for (let i = 0; i < 30; i++) {
+    const raw = props.getProperty('COVER_INDEX_V2_' + i);
+    if (!raw) break;
+
+    try {
+      const part = JSON.parse(raw) || {};
+      Object.keys(part).forEach(k => all[k] = part[k]);
+    } catch (err) {
+      // ข้ามชิ้นที่อ่านไม่ได้
+    }
+  }
+
+  // ค่าที่ผู้ใช้เลือกเองต้องมีสิทธิ์เหนือดัชนีอัตโนมัติ
+  // แยกเก็บรายอัลบั้มเพื่อป้องกันงานสร้างดัชนีเก่าเขียนทับ
+  const saved = props.getProperties();
+  Object.keys(saved).forEach(key => {
+    if (key.indexOf('COVER_SELECTED_V1_') !== 0) return;
+    const albumId = key.substring('COVER_SELECTED_V1_'.length);
+    const imageId = String(saved[key] || '').trim();
+    if (albumId && imageId) all[albumId] = imageId;
+  });
+
+  return all;
+}
+
+function saveCoverIndex_(index) {
+  const props = PropertiesService.getScriptProperties();
+
+  for (let i = 0; i < 30; i++) {
+    props.deleteProperty('COVER_INDEX_V2_' + i);
+  }
+
+  const entries = Object.keys(index || {});
+  const chunkSize = 40;
+  let shard = 0;
+
+  for (let i = 0; i < entries.length; i += chunkSize) {
+    const part = {};
+    entries.slice(i, i + chunkSize).forEach(k => {
+      part[k] = index[k];
+    });
+
+    props.setProperty(
+      'COVER_INDEX_V2_' + shard,
+      JSON.stringify(part)
+    );
+    shard++;
+  }
+
+  return shard;
+}
+
+/**
+ * ดึงภาพปกของอัลบั้มที่ต้องการแบบ lazy load
+ * ไม่โหลดภาพทั้งหมดของอัลบั้ม และไม่ต้องสแกนทุกอัลบั้มตอนเปิดหน้าแรก
+ */
+function getActivityCovers(activityFolderIds) {
+  const ids = Array.isArray(activityFolderIds) ? activityFolderIds : [];
+  const catalog = getCatalog_();
+  const allowed = {};
+  (catalog.activities || []).forEach(a => {
+    allowed[String(a.id)] = true;
+  });
+
+  const index = getCoverIndex_();
+  const result = {};
+  let changed = false;
+
+  ids.slice(0, 20).forEach(rawId => {
+    const id = String(rawId || '').trim();
+    if (!id || !allowed[id]) return;
+
+    try {
+      const folder = DriveApp.getFolderById(id);
+      let image = null;
+      const indexedId = index[id];
+      const manuallySelected = !!PropertiesService.getScriptProperties()
+        .getProperty('COVER_SELECTED_V1_' + id);
+
+      if (indexedId) {
+        image = findImageRecursive_(folder, indexedId, {});
+      }
+
+      // ถ้าเป็นปกที่ผู้ใช้เลือกเอง ห้ามแทนด้วย COVER/ภาพแรกอัตโนมัติ
+      // แม้ Drive จะอ่านภาพนั้นไม่ได้ชั่วคราวก็ตาม
+      if (!image && manuallySelected) return;
+
+      if (!image) image = findCoverImage_(folder);
+      if (!image) return;
+
+      const imageId = image.getId();
+      if (index[id] !== imageId) {
+        index[id] = imageId;
+        changed = true;
+      }
+
+      try {
+        image.setSharing(
+          DriveApp.Access.ANYONE_WITH_LINK,
+          DriveApp.Permission.VIEW
+        );
+      } catch (shareErr) {}
+
+      result[id] = {
+        id: imageId,
+        thumbUrl: thumbUrl_(imageId)
+      };
+    } catch (err) {}
+  });
+
+  if (changed) saveCoverIndex_(index);
+  return result;
+}
+
+function applyCoverIndex_(activities) {
+  const list = Array.isArray(activities) ? activities : [];
+  const index = getCoverIndex_();
+
+  return list.map(a => {
+    const imageId = index[String(a.id)];
+    if (!imageId) return a;
+
+    return Object.assign({}, a, {
+      coverId: imageId,
+      thumbUrl: thumbUrl_(imageId)
+    });
+  });
+}
+
+function getCoverIndexStatus() {
+  const props = PropertiesService.getScriptProperties();
+  const index = getCoverIndex_();
+  const builtAt = props.getProperty('COVER_INDEX_BUILT_AT') || '';
+  const cursor = Number(props.getProperty('COVER_INDEX_CURSOR') || 0);
+  const active = props.getProperty('COVER_INDEX_ACTIVE') === '1';
+
+  return {
+    built: Object.keys(index).length > 0,
+    count: Object.keys(index).length,
+    builtAt: builtAt,
+    active: active,
+    cursor: cursor
+  };
+}
+
+function getActivity(activityFolderId) {
+  const rootFolder = validateActivityFolder_(activityFolderId);
+  const parents = rootFolder.getParents();
+  const yearName = parents.hasNext() ? parents.next().getName() : '';
+
+  const contents = getDirectFolderContents_(rootFolder);
+  const totalImageCount = countImagesRecursive_(rootFolder, {});
+
+  return {
+    id: rootFolder.getId(),
+    name: rootFolder.getName(),
+    year: yearName,
+    updated: rootFolder.getLastUpdated().getTime(),
+    coverId: getCoverIndex_()[String(rootFolder.getId())] || '',
+    imageCount: totalImageCount,
+    folders: contents.folders,
+    images: contents.images,
+    folderId: rootFolder.getId(),
+    isRoot: true,
+    breadcrumb: [{id: rootFolder.getId(), name: rootFolder.getName()}]
+  };
+}
+
+/**
+ * เปิดดูเฉพาะสิ่งที่อยู่ "ชั้นปัจจุบัน"
+ * ไม่ไล่โหลดรูปจากโฟลเดอร์ย่อยทั้งหมดพร้อมกัน
+ */
+function getActivityFolderContents(activityFolderId, folderId) {
+  const rootFolder = validateActivityFolder_(activityFolderId);
+  const targetFolder = validateFolderInsideActivity_(rootFolder, folderId);
+  const contents = getDirectFolderContents_(targetFolder);
+
+  return {
+    id: rootFolder.getId(),
+    name: rootFolder.getName(),
+    year: getActivityYearName_(rootFolder),
+    updated: rootFolder.getLastUpdated().getTime(),
+    coverId: getCoverIndex_()[String(rootFolder.getId())] || '',
+    imageCount: countImagesRecursive_(rootFolder, {}),
+    folderId: targetFolder.getId(),
+    folderName: targetFolder.getName(),
+    isRoot: String(targetFolder.getId()) === String(rootFolder.getId()),
+    folders: contents.folders,
+    images: contents.images,
+    breadcrumb: buildFolderBreadcrumb_(rootFolder, targetFolder)
+  };
+}
+
+/**
+ * นับจำนวนภาพของอัลบั้มโดยไม่สร้างรายการข้อมูลภาพทั้งหมด
+ */
+function getActivityImageCounts(activityFolderIds) {
+  const ids = Array.isArray(activityFolderIds) ? activityFolderIds : [];
+  const result = {};
+
+  ids.slice(0, 200).forEach(id => {
+    try {
+      const folder = validateActivityFolder_(id);
+      result[String(id)] = countImagesRecursive_(folder, {});
+    } catch (err) {
+      result[String(id)] = null;
+    }
+  });
+
+  return result;
+}
+
+function getActivityYearName_(folder) {
+  const parents = folder.getParents();
+  return parents.hasNext() ? parents.next().getName() : '';
+}
+
+function validateActivityFolder_(activityFolderId) {
+  const folderId = String(activityFolderId || '').trim();
+  if (!folderId) throw new Error('ไม่พบรหัสอัลบั้ม');
+
+  const catalog = getCatalog_();
+  const found = (catalog.activities || []).some(
+    a => String(a.id) === folderId
+  );
+
+  if (!found) {
+    throw new Error('อัลบั้มนี้ไม่อยู่ในคลังภาพที่ระบบอนุญาต');
+  }
+
+  return DriveApp.getFolderById(folderId);
+}
+
+function validateFolderInsideActivity_(rootFolder, folderId) {
+  const targetId = String(folderId || '').trim();
+  if (!targetId) return rootFolder;
+  if (String(rootFolder.getId()) === targetId) return rootFolder;
+
+  const target = DriveApp.getFolderById(targetId);
+  const visited = {};
+  const queue = [rootFolder];
+
+  while (queue.length) {
+    const current = queue.shift();
+    const currentId = String(current.getId());
+
+    if (visited[currentId]) continue;
+    visited[currentId] = true;
+
+    const folders = current.getFolders();
+    while (folders.hasNext()) {
+      const child = folders.next();
+      if (String(child.getId()) === targetId) return child;
+      queue.push(child);
+    }
+  }
+
+  throw new Error('โฟลเดอร์ย่อยนี้ไม่อยู่ในอัลบั้มที่ระบุ');
+}
+
+function getDirectFolderContents_(folder) {
+  const images = [];
+  const folders = [];
+
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    if (!isImage_(file)) continue;
+
+    images.push({
+      id: file.getId(),
+      name: file.getName(),
+      size: file.getSize(),
+      updated: file.getLastUpdated().getTime(),
+      thumbUrl: thumbUrl_(file.getId()),
+      viewUrl: 'https://drive.google.com/file/d/' +
+        file.getId() + '/view'
+    });
+  }
+
+  const childFolders = folder.getFolders();
+  while (childFolders.hasNext()) {
+    const child = childFolders.next();
+    folders.push({
+      id: child.getId(),
+      name: child.getName(),
+      updated: child.getLastUpdated().getTime()
+    });
+  }
+
+  images.sort((a, b) => b.updated - a.updated);
+  folders.sort((a, b) => b.updated - a.updated);
+
+  return {images: images, folders: folders};
+}
+
+function countImagesRecursive_(folder, visited) {
+  if (!folder) return 0;
+
+  visited = visited || {};
+  const folderId = String(folder.getId());
+
+  if (visited[folderId]) return 0;
+  visited[folderId] = true;
+
+  let count = 0;
+
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    if (isImage_(file)) count++;
+  }
+
+  const folders = folder.getFolders();
+  while (folders.hasNext()) {
+    count += countImagesRecursive_(folders.next(), visited);
+  }
+
+  return count;
+}
+
+function buildFolderBreadcrumb_(rootFolder, targetFolder) {
+  const rootId = String(rootFolder.getId());
+  const targetId = String(targetFolder.getId());
+
+  if (rootId === targetId) {
+    return [{id: rootId, name: rootFolder.getName()}];
+  }
+
+  const path = [];
+  let current = targetFolder;
+  const visited = {};
+
+  while (current && !visited[String(current.getId())]) {
+    const id = String(current.getId());
+    visited[id] = true;
+    path.unshift({id: id, name: current.getName()});
+
+    if (id === rootId) break;
+
+    const parents = current.getParents();
+    current = parents.hasNext() ? parents.next() : null;
+  }
+
+  if (!path.length || String(path[0].id) !== rootId) {
+    throw new Error('ไม่สามารถสร้างเส้นทางโฟลเดอร์ของอัลบั้มนี้ได้');
+  }
+
+  return path;
+}
+
+/**
+ * อ่านภาพจากโฟลเดอร์หลักและโฟลเดอร์ย่อยทั้งหมด
+ * ใช้กับการดาวน์โหลดและแจ้งภาพแบบรวมทั้งอัลบั้ม
+ */
+function collectImagesRecursive_(folder, output, visited) {
+  if (!folder || !output) return;
+
+  const folderId = String(folder.getId());
+  visited = visited || {};
+
+  // ป้องกันกรณีโครงสร้างมีการอ้างอิงซ้ำ
+  if (visited[folderId]) return;
+  visited[folderId] = true;
+
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+
+    if (!isImage_(file)) continue;
+
+    output.push({
+      id: file.getId(),
+      name: file.getName(),
+      size: file.getSize(),
+      updated: file.getLastUpdated().getTime(),
+      thumbUrl: thumbUrl_(file.getId()),
+      viewUrl: 'https://drive.google.com/file/d/' +
+        file.getId() + '/view'
+    });
+  }
+
+  const folders = folder.getFolders();
+  while (folders.hasNext()) {
+    collectImagesRecursive_(folders.next(), output, visited);
+  }
+}
+
+
+/**
+ * สร้าง ZIP จากภาพที่ผู้ชมเลือกในอัลบั้ม
+ */
+/**
+ * ตั้งภาพที่เลือกให้เป็นปกอัลบั้มแบบสาธารณะ
+ * ทุกคนสามารถเลือกได้ แต่เลือกได้เฉพาะภาพที่อยู่ในอัลบั้มจริงเท่านั้น
+ */
+function setAlbumCover(activityFolderId, imageId) {
+  const rootFolder = validateActivityFolder_(activityFolderId);
+  const folderId = String(rootFolder.getId());
+  const targetId = String(imageId || '').trim();
+
+  if (!targetId) {
+    throw new Error('ไม่พบรหัสภาพ');
+  }
+
+  const target = findImageRecursive_(rootFolder, targetId, {});
+  if (!target) {
+    throw new Error('ไม่พบภาพนี้ในอัลบั้มที่ระบุ');
+  }
+
+  try {
+    target.setSharing(
+      DriveApp.Access.ANYONE_WITH_LINK,
+      DriveApp.Permission.VIEW
+    );
+  } catch (shareErr) {}
+
+  const index = getCoverIndex_();
+  index[folderId] = targetId;
+  const shards = saveCoverIndex_(index);
+
+  // บันทึกปกที่ผู้ใช้เลือกแยกต่างหาก เพื่อไม่ให้กระบวนการสร้างปกอัตโนมัติเขียนทับ
+  PropertiesService.getScriptProperties().setProperty(
+    'COVER_SELECTED_V1_' + folderId,
+    targetId
+  );
+
+  return {
+    ok: true,
+    activityId: folderId,
+    coverId: targetId,
+    thumbUrl: thumbUrl_(targetId),
+    shards: shards,
+    message: 'ตั้งปกอัลบั้มเรียบร้อย'
+  };
+}
+
+/**
+ * คืนค่าปกเป็นภาพแรกที่พบในอัลบั้มแบบสาธารณะ
+ */
+function resetAlbumCover(activityFolderId) {
+  const folder = validateActivityFolder_(activityFolderId);
+  const image = findFirstImage_(folder);
+
+  if (!image) {
+    throw new Error('ไม่พบภาพในอัลบั้มนี้');
+  }
+
+  try {
+    image.setSharing(
+      DriveApp.Access.ANYONE_WITH_LINK,
+      DriveApp.Permission.VIEW
+    );
+  } catch (shareErr) {}
+
+  const folderId = String(folder.getId());
+  const index = getCoverIndex_();
+  index[folderId] = image.getId();
+  const shards = saveCoverIndex_(index);
+  PropertiesService.getScriptProperties().setProperty(
+    'COVER_SELECTED_V1_' + folderId,
+    image.getId()
+  );
+
+  return {
+    ok: true,
+    activityId: folder.getId(),
+    coverId: image.getId(),
+    thumbUrl: thumbUrl_(image.getId()),
+    shards: shards,
+    message: 'คืนค่าปกเป็นภาพแรกของอัลบั้มแล้ว'
+  };
+}
+
+function findImageRecursive_(folder, imageId, visited) {
+  if (!folder) return null;
+
+  visited = visited || {};
+  const folderId = String(folder.getId());
+  if (visited[folderId]) return null;
+  visited[folderId] = true;
+
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    if (isImage_(file) && String(file.getId()) === String(imageId)) {
+      return file;
+    }
+  }
+
+  const folders = folder.getFolders();
+  while (folders.hasNext()) {
+    const found = findImageRecursive_(folders.next(), imageId, visited);
+    if (found) return found;
+  }
+
+  return null;
+}
+
+/**
+ * หาไฟล์ที่ตั้งชื่อเป็น COVER ก่อน
+ * รองรับ COVER.jpg / COVER.jpeg / COVER.png และชื่อ COVER แบบอื่น
+ * ถ้าไม่พบ จะย้อนกลับไปใช้รูปแรกของอัลบั้ม
+ */
+function findCoverImage_(folder) {
+  const coverNames = [
+    'COVER.jpg',
+    'COVER.jpeg',
+    'COVER.png',
+    'COVER.webp',
+    'cover.jpg',
+    'cover.jpeg',
+    'cover.png',
+    'cover.webp',
+    'ปก.jpg',
+    'ปก.jpeg',
+    'ปก.png'
+  ];
+
+  for (let i = 0; i < coverNames.length; i++) {
+    try {
+      const files = folder.getFilesByName(coverNames[i]);
+      while (files.hasNext()) {
+        const file = files.next();
+        if (isImage_(file)) return file;
+      }
+    } catch (err) {
+      // ลองชื่อถัดไป
+    }
+  }
+
+  return findFirstImage_(folder);
+}
+
+/**
+ * เริ่มสร้างดัชนีปกอัลบั้มแบบแบ่งชุด
+ *
+ * ไม่สแกน 444 อัลบั้มรวดเดียวอีกต่อไป
+ * จะทำทีละชุด แล้วสร้าง Trigger ให้ทำชุดถัดไปอัตโนมัติ
+ */
+function buildCoverIndex() {
+  const props = PropertiesService.getScriptProperties();
+  const catalog = getCatalog_();
+
+  // เริ่มใหม่จาก 0 และล้างดัชนีเก่า
+  for (let i = 0; i < 30; i++) {
+    props.deleteProperty('COVER_INDEX_V2_' + i);
+  }
+  props.deleteProperty('COVER_INDEX_V1');
+  props.deleteProperty('COVER_INDEX_BUILT_AT');
+  props.setProperty('COVER_INDEX_CURSOR', '0');
+  props.setProperty('COVER_INDEX_ACTIVE', '1');
+  props.setProperty('COVER_INDEX_TOTAL', String(catalog.activities.length));
+
+  deleteCoverIndexTriggers_();
+
+  // ทำชุดแรกทันที เพื่อให้ผู้ใช้เห็นว่าระบบเริ่มทำงานแล้ว
+  const result = buildCoverIndexBatch_();
+
+  // ถ้ายังไม่ครบ ให้ทำต่ออัตโนมัติทุก 1 นาที
+  if (!result.done) {
+    ScriptApp.newTrigger('buildCoverIndexBatch_')
+      .timeBased()
+      .everyMinutes(1)
+      .create();
+  }
+
+  return result;
+}
+
+/**
+ * ประมวลผลปก 35 อัลบั้มต่อครั้ง
+ * Trigger จะเรียกฟังก์ชันนี้จนกว่าจะครบ
+ */
+function buildCoverIndexBatch_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    return {
+      ok: false,
+      message: 'มีการสร้างดัชนีปกกำลังทำงานอยู่'
+    };
+  }
+
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const catalog = getCatalog_();
+    const activities = catalog.activities || [];
+    const total = activities.length;
+    const batchSize = 35;
+    let cursor = Number(props.getProperty('COVER_INDEX_CURSOR') || 0);
+    const index = getCoverIndex_();
+
+    if (cursor >= total) {
+      props.setProperty('COVER_INDEX_ACTIVE', '0');
+      props.setProperty('COVER_INDEX_BUILT_AT', new Date().toISOString());
+      deleteCoverIndexTriggers_();
+
+      return {
+        ok: true,
+        done: true,
+        albumsChecked: total,
+        coversFound: Object.keys(index).length,
+        message: 'สร้างดัชนีปกอัลบั้มเสร็จแล้ว ' +
+          Object.keys(index).length + ' จาก ' + total + ' อัลบั้ม'
+      };
+    }
+
+    const end = Math.min(cursor + batchSize, total);
+    let checkedThisBatch = 0;
+    let foundThisBatch = 0;
+
+    for (let i = cursor; i < end; i++) {
+      const activity = activities[i];
+      checkedThisBatch++;
+
+      try {
+        const folder = DriveApp.getFolderById(String(activity.id));
+        const image = findCoverImage_(folder);
+
+        if (image) {
+          index[String(activity.id)] = image.getId();
+          foundThisBatch++;
+        }
+      } catch (err) {
+        // ข้ามอัลบั้มที่อ่านไม่ได้ แล้วไปต่ออัลบั้มถัดไป
+      }
+    }
+
+    const shards = saveCoverIndex_(index);
+    cursor = end;
+    props.setProperty('COVER_INDEX_CURSOR', String(cursor));
+
+    const done = cursor >= total;
+
+    if (done) {
+      props.setProperty('COVER_INDEX_ACTIVE', '0');
+      props.setProperty('COVER_INDEX_BUILT_AT', new Date().toISOString());
+      deleteCoverIndexTriggers_();
+    }
+
+    return {
+      ok: true,
+      done: done,
+      albumsChecked: cursor,
+      totalAlbums: total,
+      coversFound: Object.keys(index).length,
+      checkedThisBatch: checkedThisBatch,
+      foundThisBatch: foundThisBatch,
+      shards: shards,
+      message: done
+        ? 'สร้างดัชนีปกอัลบั้มเสร็จแล้ว ' +
+          Object.keys(index).length + ' จาก ' + total + ' อัลบั้ม'
+        : 'สร้างปกแล้ว ' + cursor + ' จาก ' + total +
+          ' อัลบั้ม และจะทำต่ออัตโนมัติ'
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteCoverIndexTriggers_() {
+  const triggers = ScriptApp.getProjectTriggers();
+
+  triggers.forEach(trigger => {
+    if (trigger.getHandlerFunction() === 'buildCoverIndexBatch_') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function clearCoverIndex() {
+  const props = PropertiesService.getScriptProperties();
+
+  deleteCoverIndexTriggers_();
+
+  for (let i = 0; i < 30; i++) {
+    props.deleteProperty('COVER_INDEX_V2_' + i);
+  }
+
+  props.deleteProperty('COVER_INDEX_V1');
+  props.deleteProperty('COVER_INDEX_BUILT_AT');
+  props.deleteProperty('COVER_INDEX_CURSOR');
+  props.deleteProperty('COVER_INDEX_TOTAL');
+  props.deleteProperty('COVER_INDEX_ACTIVE');
+
+  return 'ล้างดัชนีปกอัลบั้มแล้ว';
+}
+
+
+/**
+ * =========================================================
+ * ระบบเพิ่มกิจกรรม/อัปโหลดภาพจากหน้าหลัก (ไม่ต้องล็อกอิน)
+ * =========================================================
+ * หมายเหตุ: ฟังก์ชันชุดนี้เปิดให้ผู้ที่เข้าหน้าเว็บสามารถเพิ่มภาพได้
+ * จึงจำกัดปลายทางให้อยู่ภายใน ROOT_FOLDER_ID เท่านั้น และรับเฉพาะไฟล์ภาพ
+ */
+
+const PUBLIC_UPLOAD_MAX_BYTES = 15 * 1024 * 1024; // 15 MB / ไฟล์
+const PUBLIC_UPLOAD_MAX_FILES = 30;              // สูงสุด 30 ไฟล์ต่อครั้ง
+
+/**
+ * คืนรายการปีและโฟลเดอร์ทั้งหมดภายในคลังสำหรับใช้เป็นปลายทางอัปโหลด
+ * ไม่ต้องใช้รหัสผ่าน
+ */
+function getPublicUploadTargets() {
+  const root = getRoot_();
+  const years = [];
+  const seen = {};
+
+  function addYear_(folder) {
+    if (!folder) return;
+    const id = String(folder.getId());
+    if (seen[id]) return;
+
+    const name = folder.getName();
+    const year = extractYear_(name);
+    if (year <= 0) return;
+
+    seen[id] = true;
+    years.push({
+      id: id,
+      name: name,
+      path: name,
+      year: year,
+      isYear: true
+    });
+  }
+
+  // สำคัญ: ไม่ไล่ทุกโฟลเดอร์ทั้งคลังในครั้งแรก
+  // เพราะคลังภาพอาจมีหลายร้อย/หลายพันโฟลเดอร์ ทำให้ Web App timeout
+  // หน้าเว็บต้องการ "ปี" ก่อนเท่านั้น แล้วค่อยโหลดโฟลเดอร์ของปีที่เลือก
+  if (extractYear_(root.getName()) > 0) {
+    addYear_(root);
+  } else {
+    const level1 = getChildFoldersIncludingShortcuts_(root);
+    level1.forEach(child => {
+      if (extractYear_(child.getName()) > 0) {
+        addYear_(child);
+        return;
+      }
+
+      // รองรับโครงสร้าง ROOT / กลุ่ม / ปี
+      const level2 = getChildFoldersIncludingShortcuts_(child);
+      level2.forEach(maybeYear => {
+        if (extractYear_(maybeYear.getName()) > 0) addYear_(maybeYear);
+      });
+    });
+  }
+
+  years.sort((a, b) =>
+    (Number(b.year) - Number(a.year)) ||
+    String(b.name).localeCompare(String(a.name), 'th')
+  );
+
+  return { years: years };
+}
+
+/**
+ * โหลดโฟลเดอร์ภายใน "ปีที่เลือก" เท่านั้น
+ * ช่วยให้หน้าอัปโหลดเปิดเร็ว แม้คลังภาพจะมีจำนวนโฟลเดอร์มาก
+ */
+function getPublicUploadFolders(yearFolderId) {
+  const yearFolder = assertPublicUploadFolder_(yearFolderId);
+  const year = extractYear_(yearFolder.getName());
+  if (!year) throw new Error('โฟลเดอร์ที่เลือกไม่ใช่โฟลเดอร์ปี');
+
+  const folders = [];
+  const seen = {};
+  const MAX_FOLDERS = 1000;
+
+  function walk_(folder, path, depth) {
+    if (!folder || depth > 12 || folders.length >= MAX_FOLDERS) return;
+
+    const folderId = String(folder.getId());
+    if (seen[folderId]) return;
+    seen[folderId] = true;
+
+    // โฟลเดอร์กิจกรรม/โฟลเดอร์ย่อย ไม่รวมตัวโฟลเดอร์ปีเอง
+    if (folderId !== String(yearFolder.getId())) {
+      folders.push({
+        id: folderId,
+        name: folder.getName(),
+        path: path,
+        year: year,
+        isYear: false
+      });
+    }
+
+    if (folders.length >= MAX_FOLDERS) return;
+
+    const children = getChildFoldersIncludingShortcuts_(folder);
+    children.forEach(child => {
+      if (folders.length >= MAX_FOLDERS) return;
+      const childPath = path + ' / ' + child.getName();
+      walk_(child, childPath, depth + 1);
+    });
+  }
+
+  const children = getChildFoldersIncludingShortcuts_(yearFolder);
+  children.forEach(child => {
+    if (folders.length < MAX_FOLDERS) {
+      walk_(child, child.getName(), 1);
+    }
+  });
+
+  folders.sort((a, b) =>
+    String(a.path).localeCompare(String(b.path), 'th')
+  );
+
+  return {
+    year: yearFolder.getName(),
+    yearId: yearFolder.getId(),
+    folders: folders,
+    truncated: folders.length >= MAX_FOLDERS
+  };
+}
+
+/** ตรวจว่าโฟลเดอร์เป้าหมายอยู่ภายในคลังจริง
+ * ตรวจจากสาย parent ก่อน ไม่ไล่สแกนทุกโฟลเดอร์ซ้ำทุกภาพ
+ * Shortcut ที่ชี้ไปยังโฟลเดอร์ภายนอกใช้ fallback แบบเดิม และ cache ผลตรวจ
+ */
+function assertPublicUploadFolder_(folderId) {
+  const targetId = String(folderId || '').trim();
+  if (!targetId) throw new Error('ไม่พบโฟลเดอร์ปลายทาง');
+
+  const root = getRoot_();
+  const rootId = String(root.getId());
+  if (targetId === rootId) return root;
+
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'PUBLIC_UPLOAD_OK_' + targetId;
+  if (cache.get(cacheKey) === '1') {
+    try {
+      return DriveApp.getFolderById(targetId);
+    } catch (err) {
+      cache.remove(cacheKey);
+    }
+  }
+
+  let target;
+  try {
+    target = DriveApp.getFolderById(targetId);
+  } catch (err) {
+    throw new Error('ไม่พบโฟลเดอร์ปลายทาง หรือไม่มีสิทธิ์เข้าถึง');
+  }
+
+  // วิธีเร็ว: ไล่ parent ของโฟลเดอร์เป้าหมายขึ้นไปจนพบ ROOT
+  const visited = {};
+  const queue = [{ folder: target, depth: 0 }];
+  let checked = 0;
+  while (queue.length && checked < 200) {
+    const item = queue.shift();
+    const current = item.folder;
+    if (!current || item.depth > 30) continue;
+
+    const currentId = String(current.getId());
+    if (currentId === rootId) {
+      cache.put(cacheKey, '1', 300);
+      return target;
+    }
+    if (visited[currentId]) continue;
+    visited[currentId] = true;
+    checked++;
+
+    const parents = current.getParents();
+    while (parents.hasNext()) {
+      const parent = parents.next();
+      if (String(parent.getId()) === rootId) {
+        cache.put(cacheKey, '1', 300);
+        return target;
+      }
+      if (!visited[String(parent.getId())]) {
+        queue.push({ folder: parent, depth: item.depth + 1 });
+      }
+    }
+  }
+
+  // Fallback สำหรับ Shortcut ที่ชี้ไปยังโฟลเดอร์ซึ่งไม่ได้มี ROOT เป็น parent จริง
+  const fallbackVisited = {};
+  const stack = [root];
+  let fallbackChecked = 0;
+  while (stack.length && fallbackChecked < 5000) {
+    const current = stack.pop();
+    if (!current) continue;
+
+    const currentId = String(current.getId());
+    if (fallbackVisited[currentId]) continue;
+    fallbackVisited[currentId] = true;
+    fallbackChecked++;
+
+    const children = getChildFoldersIncludingShortcuts_(current);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      const childId = String(child.getId());
+      if (childId === targetId) {
+        cache.put(cacheKey, '1', 300);
+        return target;
+      }
+      if (!fallbackVisited[childId]) stack.push(child);
+    }
+  }
+
+  throw new Error('ไม่อนุญาตให้ใช้งานโฟลเดอร์นี้: ต้องเป็นโฟลเดอร์ภายในคลังภาพกิจกรรม');
+}
+
+/** สร้างปีใหม่ใต้ ROOT เมื่อผู้ใช้เลือก "สร้างปีใหม่" */
+function createPublicYearFolder(yearName) {
+  const root = getRoot_();
+  const name = String(yearName || '').trim();
+
+  if (!name) throw new Error('กรุณาระบุชื่อปี เช่น 2569');
+
+  const year = extractYear_(name);
+  if (!year) {
+    throw new Error('ชื่อปีต้องมีปี พ.ศ. เช่น 2569 หรือชื่อที่มี 2569');
+  }
+
+  // ถ้ามีปีเดียวกันอยู่แล้ว ให้ใช้ของเดิมแทนการสร้างซ้ำ
+  const children = getChildFoldersIncludingShortcuts_(root);
+  for (let i = 0; i < children.length; i++) {
+    if (extractYear_(children[i].getName()) === year) {
+      return {
+        ok: true,
+        id: children[i].getId(),
+        name: children[i].getName(),
+        created: false,
+        message: 'พบโฟลเดอร์ปีเดิมแล้ว'
+      };
+    }
+  }
+
+  const folder = root.createFolder(name);
+  clearCatalogCaches_();
+
+  return {
+    ok: true,
+    id: folder.getId(),
+    name: folder.getName(),
+    created: true,
+    message: 'สร้างโฟลเดอร์ปีเรียบร้อย'
+  };
+}
+
+/** สร้างโฟลเดอร์กิจกรรมในปีที่เลือก โดยไม่ต้องล็อกอิน */
+function createPublicActivityFolder(yearFolderId, activityName) {
+  const yearFolder = assertPublicUploadFolder_(yearFolderId);
+  const yearName = yearFolder.getName();
+  const year = extractYear_(yearName);
+
+  if (!year) {
+    throw new Error('โฟลเดอร์ที่เลือกไม่ใช่โฟลเดอร์ปี');
+  }
+
+  const name = String(activityName || '').trim();
+  if (name.length < 2) {
+    throw new Error('กรุณาระบุชื่อกิจกรรมอย่างน้อย 2 ตัวอักษร');
+  }
+  if (name.length > 150) {
+    throw new Error('ชื่อกิจกรรมยาวเกินไป');
+  }
+
+  const folders = getChildFoldersIncludingShortcuts_(yearFolder);
+  for (let i = 0; i < folders.length; i++) {
+    if (folders[i].getName().trim() === name) {
+      throw new Error('มีโฟลเดอร์กิจกรรมชื่อนี้อยู่แล้วในปีที่เลือก');
+    }
+  }
+
+  const folder = yearFolder.createFolder(name);
+  clearCatalogCaches_();
+
+  return {
+    ok: true,
+    id: folder.getId(),
+    name: folder.getName(),
+    year: yearName,
+    message: 'สร้างโฟลเดอร์กิจกรรมเรียบร้อย'
+  };
+}
+
+/** อัปโหลดภาพเข้าโฟลเดอร์ใดก็ได้ภายในคลัง */
+function uploadPublicActivityImage(folderId, fileName, mimeType, base64Data) {
+  const folder = assertPublicUploadFolder_(folderId);
+  const mime = String(mimeType || '').toLowerCase().trim();
+  const name = String(fileName || 'ภาพกิจกรรม').trim();
+  const data = String(base64Data || '').trim();
+
+  if (!mime || mime.indexOf('image/') !== 0) {
+    throw new Error('รับเฉพาะไฟล์ภาพเท่านั้น');
+  }
+
+  if (!data) throw new Error('ไม่พบข้อมูลไฟล์ภาพ');
+
+  // รองรับทั้ง data URL และ Base64 ล้วน
+  const cleanBase64 = data.indexOf(',') >= 0
+    ? data.substring(data.indexOf(',') + 1)
+    : data;
+
+  const estimatedBytes = Math.floor(cleanBase64.length * 0.75);
+  if (estimatedBytes > PUBLIC_UPLOAD_MAX_BYTES) {
+    throw new Error('ไฟล์ใหญ่เกิน 15 MB: ' + name);
+  }
+
+  const safeName = sanitizeUploadFileName_(name);
+  if (!safeName) throw new Error('ชื่อไฟล์ไม่ถูกต้อง');
+
+  let bytes;
+  try {
+    bytes = Utilities.base64Decode(cleanBase64);
+  } catch (err) {
+    throw new Error('อ่านข้อมูลภาพไม่สำเร็จ: ' + name);
+  }
+
+  if (bytes.length > PUBLIC_UPLOAD_MAX_BYTES) {
+    throw new Error('ไฟล์ใหญ่เกิน 15 MB: ' + name);
+  }
+
+  const blob = Utilities.newBlob(bytes, mime, safeName);
+  const file = folder.createFile(blob);
+
+  // ถ้าเป็นโฟลเดอร์กิจกรรมโดยตรงของโฟลเดอร์ปี และยังไม่มีปก
+  // ให้ภาพแรกที่อัปโหลดเป็นปกโดยอัตโนมัติ
+  try {
+    const parents = folder.getParents();
+    if (parents.hasNext()) {
+      const parent = parents.next();
+      if (extractYear_(parent.getName()) > 0) {
+        const coverIndex = getCoverIndex_();
+        const folderId = String(folder.getId());
+        if (!coverIndex[folderId]) {
+          coverIndex[folderId] = file.getId();
+          saveCoverIndex_(coverIndex);
+        }
+      }
+    }
+  } catch (err) {}
+
+  try {
+    file.setSharing(
+      DriveApp.Access.ANYONE_WITH_LINK,
+      DriveApp.Permission.VIEW
+    );
+  } catch (err) {
+    // หาก Workspace ไม่อนุญาตการแชร์สาธารณะ ให้ไฟล์ยังคงถูกเก็บใน Drive
+  }
+
+  clearCatalogCaches_();
+
+  return {
+    ok: true,
+    id: file.getId(),
+    name: file.getName(),
+    size: file.getSize(),
+    thumbUrl: thumbUrl_(file.getId()),
+    viewUrl: 'https://drive.google.com/file/d/' + file.getId() + '/view'
+  };
+}
+
+function sanitizeUploadFileName_(name) {
+  return String(name || 'image.jpg')
+    .replace(/[\\\/\:\*\?"<>\|#%{}$!'@+`=]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function clearCatalogCaches_() {
+  const cache = CacheService.getScriptCache();
+  cache.remove('CATALOG_V2');
+  cache.remove('CATALOG_V8');
+}
+
+function createImageZip(fileIds, activityName) {
+  /**
+   * V23: สร้าง ZIP ชั่วคราวใน Google Drive เฉพาะระหว่างการดาวน์โหลด
+   * - ไม่แปลงภาพเป็น JPG เพื่อลดเวลารอ
+   * - ใช้ไฟล์ต้นฉบับโดยตรง
+   * - ตั้งเป็นสาธารณะด้วยลิงก์
+   * - ตั้งเวลานำ ZIP ไปถังขยะอัตโนมัติภายหลัง
+   */
+  const ids = Array.isArray(fileIds) ? fileIds : [];
+  if (!ids.length) throw new Error('กรุณาเลือกภาพอย่างน้อย 1 ภาพ');
+
+  const blobs = [];
+  const safeName = sanitizeFileName_(activityName || 'ภาพกิจกรรม');
+  let skipped = 0;
+
+  ids.forEach(id => {
+    try {
+      const file = DriveApp.getFileById(String(id));
+      if (!isImage_(file)) {
+        skipped++;
+        return;
+      }
+
+      // ใช้ไฟล์ต้นฉบับโดยตรง ไม่แปลงเป็น JPG
+      blobs.push(file.getBlob().setName(file.getName()));
+    } catch (err) {
+      skipped++;
+    }
+  });
+
+  if (!blobs.length) {
+    throw new Error('ไม่พบภาพที่สามารถดาวน์โหลดได้');
+  }
+
+  const zipName = safeName + '_' +
+    Utilities.formatDate(
+      new Date(),
+      Session.getScriptTimeZone() || 'Asia/Bangkok',
+      'yyyyMMdd_HHmmss'
+    ) + '.zip';
+
+  const zipBlob = Utilities.zip(blobs, zipName);
+  const tempFile = DriveApp.createFile(zipBlob);
+
+  try {
+    tempFile.setSharing(
+      DriveApp.Access.ANYONE_WITH_LINK,
+      DriveApp.Permission.VIEW
+    );
+  } catch (err) {}
+
+  // เก็บ ZIP ไว้ชั่วคราว แล้วตั้งเวลาให้ลบทิ้งภายหลัง
+  registerTempZipForCleanup_(tempFile.getId());
+
+  return {
+    ok: true,
+    fileId: tempFile.getId(),
+    fileName: tempFile.getName(),
+    url: 'https://drive.google.com/uc?export=download&id=' +
+      encodeURIComponent(tempFile.getId()),
+    count: blobs.length,
+    skipped: skipped,
+    mode: 'TEMP_ZIP_V23'
+  };
+}
+
+function registerTempZipForCleanup_(fileId) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'TEMP_ZIP_FILES_V23';
+  let ids = [];
+
+  try {
+    ids = JSON.parse(props.getProperty(key) || '[]');
+  } catch (err) {
+    ids = [];
+  }
+
+  if (!ids.includes(String(fileId))) ids.push(String(fileId));
+  props.setProperty(key, JSON.stringify(ids.slice(-50)));
+
+  // สร้าง trigger เพียงตัวเดียว
+  const triggers = ScriptApp.getProjectTriggers();
+  const exists = triggers.some(t => t.getHandlerFunction() === 'cleanupTempZipFiles_');
+
+  if (!exists) {
+    ScriptApp.newTrigger('cleanupTempZipFiles_')
+      .timeBased()
+      .after(10 * 60 * 1000)
+      .create();
+  }
+}
+
+function cleanupTempZipFiles_() {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'TEMP_ZIP_FILES_V23';
+  let ids = [];
+
+  try {
+    ids = JSON.parse(props.getProperty(key) || '[]');
+  } catch (err) {
+    ids = [];
+  }
+
+  ids.forEach(id => {
+    try {
+      DriveApp.getFileById(String(id)).setTrashed(true);
+    } catch (err) {}
+  });
+
+  props.deleteProperty(key);
+
+  ScriptApp.getProjectTriggers().forEach(trigger => {
+    if (trigger.getHandlerFunction() === 'cleanupTempZipFiles_') {
+      try { ScriptApp.deleteTrigger(trigger); } catch (err) {}
+    }
+  });
+}
+
+function sanitizeFileName_(name) {
+  return String(name || 'download')
+    .replace(/[\\\/:*?"<>|#%{}$!'@+`=]/g, '_')
+    .slice(0, 100);
+}
+
+
+/**
+ * แปลงภาพต้นฉบับเป็น JPEG และส่งกลับเป็น Base64
+ * ใช้สำหรับปุ่ม "ดาวน์โหลด JPG" ในตัวดูภาพ
+ */
+function createJpgDownload(fileId) {
+  const id = String(fileId || '').trim();
+  if (!id) throw new Error('ไม่พบรหัสภาพ');
+
+  const file = DriveApp.getFileById(id);
+
+  if (!isImage_(file)) {
+    throw new Error('ไฟล์นี้ไม่ใช่ภาพ');
+  }
+
+  const originalName = file.getName();
+  const originalMime = String(file.getMimeType() || '').toLowerCase();
+  const isHeic = /\.(heic|heif)$/i.test(originalName) || originalMime === 'image/heic' || originalMime === 'image/heif';
+
+  // Google Apps Script ยังแปลง HEIC/HEIF เป็น JPG โดยตรงไม่ได้
+  // จึงให้ดาวน์โหลดไฟล์ HEIC ต้นฉบับแทน เพื่อไม่ให้ระบบขึ้น Exception
+  if (isHeic) {
+    const blob = file.getBlob().setName(originalName);
+    return {
+      ok: true,
+      fileName: originalName,
+      mimeType: originalMime || 'image/heic',
+      original: true,
+      base64: Utilities.base64Encode(blob.getBytes())
+    };
+  }
+
+  const jpgName =
+    originalName.replace(/\.[^.]+$/, '') + '.jpg';
+
+  const jpgBlob = file.getBlob().getAs('image/jpeg');
+  jpgBlob.setName(jpgName);
+
+  return {
+    ok: true,
+    fileName: jpgName,
+    mimeType: 'image/jpeg',
+    original: false,
+    base64: Utilities.base64Encode(jpgBlob.getBytes())
+  };
+}
+
+function reportImage(payload) {
+  payload = payload || {};
+
+  const fileId = String(payload.fileId || '');
+  if (!fileId) throw new Error('ไม่พบรหัสภาพ');
+
+  const reason = String(payload.reason || '').trim();
+  if (!reason) throw new Error('กรุณาเลือกเหตุผล');
+
+  const reporter = String(payload.reporter || '')
+    .trim()
+    .slice(0, 120);
+
+  const file = DriveApp.getFileById(fileId);
+  const ss = getReportSpreadsheet_();
+  const sh = ss.getSheetByName(CONFIG.SHEET_NAME) || ss.getSheets()[0];
+
+  const id = Utilities.getUuid();
+
+  const autoDeleteEnabled =
+    PropertiesService.getScriptProperties()
+      .getProperty('AUTO_DELETE_ENABLED') === '1';
+
+  // บันทึกรายงานก่อนเสมอ เพื่อให้มีประวัติการแจ้ง
+  sh.appendRow([
+    id,
+    new Date(),
+    fileId,
+    file.getName(),
+    String(payload.activityName || ''),
+    String(payload.year || ''),
+    reason,
+    reporter,
+    autoDeleteEnabled ? 'กำลังลบอัตโนมัติ' : 'รอตรวจสอบ',
+    '',
+    ''
+  ]);
+
+  const reportRow = sh.getLastRow();
+
+  // หากเปิดระบบลบอัตโนมัติ ให้ลบภาพทันทีหลังจากรับแจ้ง
+  if (autoDeleteEnabled) {
+    const lock = LockService.getScriptLock();
+
+    try {
+      lock.waitLock(10000);
+
+      const now = new Date();
+      try {
+        DriveApp.getFileById(fileId).setTrashed(true);
+
+        sh.getRange(reportRow, 9, 1, 3).setValues([
+          ['ลบแล้ว (อัตโนมัติ)', now, 'AUTO_DELETE']
+        ]);
+
+        CacheService.getScriptCache().remove('CATALOG_V8');
+
+        return {
+          ok: true,
+          reportId: id,
+          autoDeleted: true,
+          message: 'แจ้งภาพแล้ว และระบบลบภาพให้อัตโนมัติทันที'
+        };
+
+      } catch (err) {
+        sh.getRange(reportRow, 9, 1, 3).setValues([
+          ['ลบไม่สำเร็จ', now, 'AUTO_DELETE']
+        ]);
+
+        return {
+          ok: true,
+          reportId: id,
+          autoDeleted: false,
+          message: 'รับแจ้งภาพแล้ว แต่ลบอัตโนมัติไม่สำเร็จ'
+        };
+      }
+
+    } finally {
+      try {
+        lock.releaseLock();
+      } catch (e) {}
+    }
+  }
+
+  return {
+    ok: true,
+    reportId: id,
+    autoDeleted: false,
+    message: 'รับแจ้งภาพแล้ว รอผู้ดูแลตรวจสอบ'
+  };
+}
+
+function adminLogin(password) {
+  const props = PropertiesService.getScriptProperties();
+
+  const savedPassword =
+    props.getProperty('ADMIN_PASSWORD') || '';
+
+  if (!password || password !== savedPassword) {
+    return {
+      ok: false,
+      message: 'รหัสผ่านไม่ถูกต้อง'
+    };
+  }
+
+  if (savedPassword === 'CHANGE_ME_NOW') {
+    return {
+      ok: false,
+      message: 'กรุณาตั้งรหัสผ่านผู้ดูแลก่อนใช้งานระบบแอดมิน'
+    };
+  }
+
+  const token = Utilities.getUuid();
+
+  CacheService.getScriptCache().put(
+    'ADMIN_' + token,
+    '1',
+    CONFIG.ADMIN_SESSION_SECONDS
+  );
+
+  return {
+    ok: true,
+    token: token
+  };
+}
+
+/**
+ * เปลี่ยนรหัสผ่านผู้ดูแล
+ */
+function changeAdminPassword(token, currentPassword, newPassword) {
+  requireAdmin_(token);
+
+  const props = PropertiesService.getScriptProperties();
+  const savedPassword =
+    props.getProperty('ADMIN_PASSWORD') || '';
+
+  currentPassword = String(currentPassword || '');
+  newPassword = String(newPassword || '');
+
+  if (!currentPassword || currentPassword !== savedPassword) {
+    throw new Error('รหัสผ่านเดิมไม่ถูกต้อง');
+  }
+
+  if (newPassword.length < 6) {
+    throw new Error('รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร');
+  }
+
+  if (newPassword === currentPassword) {
+    throw new Error('รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม');
+  }
+
+  props.setProperty('ADMIN_PASSWORD', newPassword);
+
+  // บังคับให้ออกจากระบบ เพื่อให้ใช้รหัสผ่านใหม่ในการเข้าสู่ระบบครั้งถัดไป
+  CacheService.getScriptCache().remove('ADMIN_' + token);
+
+  return {
+    ok: true,
+    message: 'เปลี่ยนรหัสผ่านเรียบร้อย กรุณาเข้าสู่ระบบใหม่'
+  };
+}
+
+/**
+ * อ่านสถานะระบบลบอัตโนมัติ
+ */
+function getAutoDeleteSettings(token) {
+  requireAdmin_(token);
+
+  const enabled =
+    PropertiesService.getScriptProperties()
+      .getProperty('AUTO_DELETE_ENABLED') === '1';
+
+  return {
+    enabled: enabled
+  };
+}
+
+/**
+ * เปิด/ปิดระบบลบอัตโนมัติ
+ *
+ * เปิด = เมื่อมีผู้แจ้งภาพ ระบบจะย้ายภาพนั้นไปถังขยะ Google Drive ทันที
+ * ปิด = ภาพจะอยู่สถานะ "รอตรวจสอบ" จนผู้ดูแลกดลบเอง
+ */
+function saveAutoDeleteSettings(token, enabled) {
+  requireAdmin_(token);
+
+  const isEnabled =
+    enabled === true ||
+    enabled === 'true' ||
+    enabled === 1 ||
+    enabled === '1';
+
+  PropertiesService.getScriptProperties()
+    .setProperty('AUTO_DELETE_ENABLED', isEnabled ? '1' : '0');
+
+  return {
+    ok: true,
+    enabled: isEnabled,
+    message: isEnabled
+      ? 'เปิดระบบลบอัตโนมัติแล้ว — ภาพที่ถูกรายงานจะถูกย้ายไปถังขยะทันที'
+      : 'ปิดระบบลบอัตโนมัติแล้ว — ภาพจะรอผู้ดูแลตรวจสอบ'
+  };
+}
+
+function adminLogout(token) {
+  if (token) {
+    CacheService.getScriptCache().remove('ADMIN_' + token);
+  }
+
+  return { ok: true };
+}
+
+function getAdminReports(token) {
+  requireAdmin_(token);
+
+  const sh = getReportSheet_();
+  const values = sh.getDataRange().getValues();
+
+  if (values.length <= 1) return [];
+
+  const rows = [];
+
+  for (let i = 1; i < values.length; i++) {
+    const r = values[i];
+
+    rows.push({
+      row: i + 1,
+      reportId: r[0],
+      timestamp: dateValue_(r[1]),
+      fileId: r[2],
+      fileName: r[3],
+      activity: r[4],
+      year: r[5],
+      reason: r[6],
+      reporter: r[7],
+      status: r[8],
+      reviewedAt: dateValue_(r[9]),
+      reviewedBy: r[10],
+      thumbUrl: thumbUrl_(r[2])
+    });
+  }
+
+  return rows.reverse();
+}
+
+/**
+ * ลบรูปตามรายการที่เลือก
+ * รูปจะถูกย้ายไป Trash ของ Google Drive ไม่ใช่ลบถาวรทันที
+ */
+function deleteReportedImages(token, reportIds) {
+  requireAdmin_(token);
+
+  const ids = Array.isArray(reportIds) ? reportIds : [];
+
+  if (!ids.length) {
+    return {
+      ok: false,
+      message: 'ไม่ได้เลือกรายการ'
+    };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+
+  try {
+    const sh = getReportSheet_();
+    const values = sh.getDataRange().getValues();
+
+    const wanted = new Set(ids.map(String));
+
+    let success = 0;
+    let failed = 0;
+
+    const now = new Date();
+    const admin = 'ADMIN';
+
+    for (let i = 1; i < values.length; i++) {
+      const reportId = String(values[i][0]);
+      const status = String(values[i][8]);
+
+      if (!wanted.has(reportId) || status !== 'รอตรวจสอบ') {
+        continue;
+      }
+
+      const fileId = String(values[i][2]);
+
+      try {
+        DriveApp.getFileById(fileId).setTrashed(true);
+
+        sh.getRange(i + 1, 9, 1, 3).setValues([
+          ['ลบแล้ว', now, admin]
+        ]);
+
+        success++;
+      } catch (err) {
+        sh.getRange(i + 1, 9, 1, 3).setValues([
+          ['ลบไม่สำเร็จ', now, admin]
+        ]);
+
+        failed++;
+      }
+    }
+
+    CacheService.getScriptCache().remove('CATALOG_V8');
+
+    return {
+      ok: true,
+      success: success,
+      failed: failed
+    };
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * ลบเฉพาะประวัติการตรวจสอบที่ดำเนินการเสร็จแล้วออกจาก Google Sheet
+ * ไม่ลบ/ไม่เปลี่ยนสถานะไฟล์ใน Google Drive
+ * สถานะที่อนุญาตให้ลบประวัติ: ลบแล้ว, ลบแล้ว (อัตโนมัติ), ไม่พบปัญหา
+ */
+
+/**
+ * กู้คืนภาพที่ถูกย้ายไปถังขยะกลับมายัง Google Drive
+ * ใช้ได้เฉพาะรายการที่มีสถานะลบแล้ว และไฟล์ยังไม่ถูกลบถาวร
+ */
+function restoreReportedImages(token, reportIds) {
+  requireAdmin_(token);
+
+  const ids = Array.isArray(reportIds) ? reportIds : [];
+
+  if (!ids.length) {
+    return {
+      ok: false,
+      message: 'ไม่ได้เลือกรายการ'
+    };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+
+  try {
+    const sh = getReportSheet_();
+    const values = sh.getDataRange().getValues();
+    const wanted = new Set(ids.map(String));
+
+    let success = 0;
+    let failed = 0;
+    const errors = [];
+    const now = new Date();
+    const admin = 'ADMIN';
+
+    for (let i = 1; i < values.length; i++) {
+      const reportId = String(values[i][0]);
+      const status = String(values[i][8] || '');
+
+      if (!wanted.has(reportId)) continue;
+      if (!['ลบแล้ว', 'ลบแล้ว (อัตโนมัติ)'].includes(status)) continue;
+
+      const fileId = String(values[i][2]);
+
+      try {
+        const file = DriveApp.getFileById(fileId);
+
+        // setTrashed(false) จะกู้ไฟล์กลับจากถังขยะ
+        // หากไฟล์ถูกลบถาวรไปแล้ว getFileById จะเกิดข้อผิดพลาด
+        file.setTrashed(false);
+
+        sh.getRange(i + 1, 9, 1, 3).setValues([
+          ['กู้คืนแล้ว', now, admin]
+        ]);
+
+        success++;
+      } catch (err) {
+        failed++;
+        errors.push({
+          reportId: reportId,
+          fileName: String(values[i][3] || ''),
+          message: String(err && err.message ? err.message : err)
+        });
+      }
+    }
+
+    CacheService.getScriptCache().remove('CATALOG_V8');
+
+    return {
+      ok: true,
+      success: success,
+      failed: failed,
+      errors: errors
+    };
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteCompletedReportHistory(token) {
+  requireAdmin_(token);
+
+  const sh = getReportSheet_();
+  const values = sh.getDataRange().getValues();
+
+  if (values.length <= 1) {
+    return {
+      ok: true,
+      deleted: 0,
+      message: 'ไม่มีประวัติที่ดำเนินการแล้ว'
+    };
+  }
+
+  const completed = new Set([
+    'ลบแล้ว',
+    'ลบแล้ว (อัตโนมัติ)',
+    'กู้คืนแล้ว',
+    'ไม่พบปัญหา'
+  ]);
+
+  const rowsToDelete = [];
+
+  for (let i = 1; i < values.length; i++) {
+    const status = String(values[i][8] || '').trim();
+    if (completed.has(status)) {
+      rowsToDelete.push(i + 1);
+    }
+  }
+
+  // ลบจากล่างขึ้นบน เพื่อไม่ให้เลขแถวที่เหลือเลื่อนผิด
+  rowsToDelete.reverse().forEach(rowNumber => {
+    sh.deleteRow(rowNumber);
+  });
+
+  return {
+    ok: true,
+    deleted: rowsToDelete.length,
+    message: rowsToDelete.length
+      ? `ลบประวัติที่ดำเนินการแล้ว ${rowsToDelete.length} รายการเรียบร้อย`
+      : 'ไม่มีประวัติที่ดำเนินการแล้วให้ลบ'
+  };
+}
+
+function rejectReports(token, reportIds) {
+  requireAdmin_(token);
+
+  const ids = Array.isArray(reportIds) ? reportIds : [];
+  const wanted = new Set(ids.map(String));
+
+  const sh = getReportSheet_();
+  const values = sh.getDataRange().getValues();
+
+  const now = new Date();
+
+  const admin = 'ADMIN';
+
+  let count = 0;
+
+  for (let i = 1; i < values.length; i++) {
+    if (
+      wanted.has(String(values[i][0])) &&
+      String(values[i][8]) === 'รอตรวจสอบ'
+    ) {
+      sh.getRange(i + 1, 9, 1, 3).setValues([
+        ['ไม่พบปัญหา', now, admin]
+      ]);
+
+      count++;
+    }
+  }
+
+  return {
+    ok: true,
+    count: count
+  };
+}
+
+function getCatalog_() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('CATALOG_V8');
+
+  if (cached) {
+    return JSON.parse(cached);
+  }
+
+  const root = getRoot_();
+
+  const years = [];
+  const activities = [];
+
+  const rootName = root.getName();
+
+  // กรณี ROOT_FOLDER_ID ชี้ตรงไปยังโฟลเดอร์ปี เช่น "ภาพกิจกรรม สพ 69"
+  if (extractYear_(rootName) > 0) {
+    years.push(rootName);
+    collectActivities_(root, rootName, activities);
+  } else {
+    // กรณี ROOT_FOLDER_ID ชี้ไปโฟลเดอร์แม่
+    const children = getChildFoldersIncludingShortcuts_(root);
+
+    children.forEach(child => {
+      const childName = child.getName();
+
+      if (extractYear_(childName) > 0) {
+        years.push(childName);
+        collectActivities_(child, childName, activities);
+      } else {
+        // รองรับโฟลเดอร์คั่นกลางอีก 1 ชั้น
+        const grandchildren =
+          getChildFoldersIncludingShortcuts_(child);
+
+        grandchildren.forEach(maybeYear => {
+          const maybeYearName = maybeYear.getName();
+
+          if (extractYear_(maybeYearName) > 0) {
+            years.push(maybeYearName);
+            collectActivities_(
+              maybeYear,
+              maybeYearName,
+              activities
+            );
+          }
+        });
+      }
+    });
+  }
+
+  // ตัดชื่อปีที่ซ้ำ
+  const uniqueYears = [...new Set(years)];
+
+  uniqueYears.sort(sortYear_);
+
+  // ปีใหม่สุดก่อน และภายในปีเดียวกันเรียงกิจกรรมล่าสุดก่อน
+  activities.sort((a, b) => {
+    const ya = extractYear_(a.year);
+    const yb = extractYear_(b.year);
+
+    return (yb - ya) || (b.latest - a.latest);
+  });
+
+  const result = {
+    years: uniqueYears,
+    activities: activities
+  };
+
+  cache.put(
+    'CATALOG_V8',
+    JSON.stringify(result),
+    CONFIG.CACHE_SECONDS
+  );
+
+  return result;
+}
+
+function collectActivities_(yearFolder, yearName, activities) {
+  // สำคัญ: ตอนสร้าง catalog ห้ามเปิด/สแกนไฟล์รูปของทุกกิจกรรม
+  // เพราะคลังภาพขนาดใหญ่จะทำให้หน้าแรกค้างนานมาก
+  // ใช้โฟลเดอร์กิจกรรมเป็นอัลบั้มโดยตรง แล้วค่อยอ่านรูปเมื่อผู้ใช้เปิดอัลบั้ม
+  const activityFolders = getChildFoldersIncludingShortcuts_(yearFolder);
+
+  activityFolders.forEach(activityFolder => {
+    try {
+      const updated = activityFolder.getLastUpdated().getTime();
+
+      activities.push({
+        id: activityFolder.getId(),
+        name: activityFolder.getName(),
+        year: yearName,
+        imageCount: null,
+        hasImages: true,
+        latest: updated,
+        coverId: '',
+        thumbUrl: ''
+      });
+    } catch (err) {
+      // ข้ามโฟลเดอร์ที่อ่านข้อมูลไม่ได้ แต่ไม่ให้ทั้งระบบล้ม
+    }
+  });
+}
+
+const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+/**
+ * อ่านทั้งโฟลเดอร์จริงและ Shortcut ที่ชี้ไปยังโฟลเดอร์
+ * Google Drive Shortcut เป็นไฟล์ชนิด application/vnd.google-apps.shortcut
+ * และมี targetId ชี้ไปยังโฟลเดอร์จริง
+ */
+function getChildFoldersIncludingShortcuts_(parentFolder) {
+  const result = [];
+
+  // โฟลเดอร์จริง
+  const folders = parentFolder.getFolders();
+  while (folders.hasNext()) {
+    result.push(folders.next());
+  }
+
+  // Shortcut ไปยังโฟลเดอร์
+  const files = parentFolder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+
+    if (file.getMimeType() !== SHORTCUT_MIME) continue;
+
+    try {
+      const targetMime = file.getTargetMimeType();
+      const targetId = file.getTargetId();
+
+      if (
+        targetId &&
+        targetMime === FOLDER_MIME
+      ) {
+        result.push(
+          DriveApp.getFolderById(targetId)
+        );
+      }
+    } catch (err) {
+      // ข้าม shortcut ที่หมดสิทธิ์หรือปลายทางถูกลบ
+    }
+  }
+
+  return result;
+}
+
+function summarizeActivity_(folder, yearName) {
+  // ห้ามไล่นับภาพทั้งหมดตอนสร้าง catalog
+  // เพราะคลังภาพขนาดใหญ่ทำให้หน้าเว็บค้าง/หมดเวลา
+  const firstImage = findFirstImage_(folder);
+
+  if (!firstImage) {
+    return {
+      id: folder.getId(),
+      name: folder.getName(),
+      year: yearName,
+      imageCount: 0,
+      latest: folder.getLastUpdated().getTime(),
+      coverId: '',
+      thumbUrl: ''
+    };
+  }
+
+  const latest = Math.max(
+    folder.getLastUpdated().getTime(),
+    firstImage.getLastUpdated().getTime()
+  );
+
+  return {
+    id: folder.getId(),
+    name: folder.getName(),
+    year: yearName,
+    // catalog รู้เพียงว่า "มีภาพ" ส่วนจำนวนจริงจะนับเมื่อเปิดอัลบั้ม
+    imageCount: null,
+    hasImages: true,
+    latest: latest,
+    coverId: firstImage.getId(),
+    thumbUrl: thumbUrl_(firstImage.getId())
+  };
+}
+
+function findFirstImage_(folder) {
+  if (!folder) return null;
+
+  // ค้นรูปในโฟลเดอร์หลักก่อน
+  const files = folder.getFiles();
+  let checked = 0;
+
+  while (files.hasNext() && checked < 100) {
+    const file = files.next();
+    checked++;
+    if (isImage_(file)) return file;
+  }
+
+  // ถ้าไม่มีรูปในโฟลเดอร์หลัก ให้ค้นต่อในโฟลเดอร์ย่อย
+  const folders = folder.getFolders();
+  while (folders.hasNext()) {
+    const found = findFirstImage_(folders.next());
+    if (found) return found;
+  }
+
+  return null;
+}
+
+function getRoot_() {
+  if (
+    !CONFIG.ROOT_FOLDER_ID ||
+    CONFIG.ROOT_FOLDER_ID === 'PUT_ROOT_FOLDER_ID_HERE'
+  ) {
+    throw new Error(
+      'กรุณาใส่ ROOT_FOLDER_ID ใน Code.gs ก่อนใช้งาน'
+    );
+  }
+
+  if (CONFIG.ROOT_FOLDER_ID === 'MY_DRIVE_ROOT') {
+    return DriveApp.getRootFolder();
+  }
+
+  return DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID);
+}
+
+function getReportSpreadsheet_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = String(
+    props.getProperty('REPORT_SHEET_ID') || ''
+  ).trim();
+
+  if (!id) {
+    throw new Error(
+      'ยังไม่ได้ตั้งค่าระบบรายงาน กรุณารัน setupSystem() 1 ครั้ง'
+    );
+  }
+
+  // ROOT_FOLDER_ID เป็นโฟลเดอร์ Google Drive
+  // ห้ามนำไปเปิดด้วย SpreadsheetApp.openById()
+  if (id === String(CONFIG.ROOT_FOLDER_ID)) {
+    throw new Error(
+      'REPORT_SHEET_ID ถูกตั้งค่าเป็น ROOT_FOLDER_ID ซึ่งเป็นโฟลเดอร์ Google Drive ' +
+      'กรุณารัน setupSystem() 1 ครั้งเพื่อสร้าง/ตั้งค่า Google Sheet สำหรับรายงาน'
+    );
+  }
+
+  const ss = SpreadsheetApp.openById(id);
+
+  let sh = ss.getSheetByName(CONFIG.SHEET_NAME);
+
+  if (!sh) {
+    sh = ss.getSheets()[0];
+
+    try {
+      sh.setName(CONFIG.SHEET_NAME);
+    } catch (e) {}
+
+    if (sh.getLastRow() === 0) {
+      sh.getRange(1, 1, 1, 11).setValues([[
+        'Report ID','Timestamp','File ID','File Name','Activity','Year',
+        'Reason','Reporter','Status','Reviewed At','Reviewed By'
+      ]]);
+      sh.setFrozenRows(1);
+    }
+  }
+
+  return ss;
+}
+
+function getReportSheet_() {
+  return getReportSpreadsheet_()
+    .getSheetByName(CONFIG.SHEET_NAME);
+}
+
+function requireAdmin_(token) {
+  if (
+    !token ||
+    CacheService.getScriptCache()
+      .get('ADMIN_' + token) !== '1'
+  ) {
+    throw new Error('SESSION_EXPIRED');
+  }
+}
+
+function isImage_(file) {
+  return String(file.getMimeType())
+    .toLowerCase()
+    .indexOf('image/') === 0;
+}
+
+function thumbUrl_(id) {
+  return (
+    'https://drive.google.com/thumbnail?id=' +
+    encodeURIComponent(id) +
+    '&sz=' +
+    CONFIG.IMAGE_THUMB_SIZE
+  );
+}
+
+function dateValue_(v) {
+  if (v instanceof Date) {
+    return v.getTime();
+  }
+
+  return v ? new Date(v).getTime() : '';
+}
+
+function sortYear_(a, b) {
+  const na = extractYear_(a);
+  const nb = extractYear_(b);
+
+  return nb - na || String(b).localeCompare(String(a), 'th');
+}
+
+function extractYear_(name) {
+  const text = String(name || '');
+
+  // รองรับ พ.ศ. เต็ม เช่น 2569
+  const buddhist = text.match(/25\d{2}/g);
+  if (buddhist && buddhist.length) {
+    return parseInt(buddhist[buddhist.length - 1], 10);
+  }
+
+  // รองรับ ค.ศ. เช่น 2026
+  const christian = text.match(/20\d{2}/g);
+  if (christian && christian.length) {
+    return parseInt(christian[christian.length - 1], 10) + 543;
+  }
+
+  // รองรับปี 2 หลักเฉพาะช่วง 50-99 เช่น 63, 64, ... 69
+  // ไม่ตีความ 00 เป็นปี
+  const shortYears = text.match(/(?:^|[^0-9])([5-9]\d)(?:[^0-9]|$)/g);
+  if (shortYears && shortYears.length) {
+    const last = shortYears[shortYears.length - 1].match(/\d{2}/);
+    return last ? 2500 + parseInt(last[0], 10) : 0;
+  }
+
+  return 0;
+}
+
+function walkFolders_(folder, callback) {
+  callback(folder);
+
+  const it = folder.getFolders();
+
+  while (it.hasNext()) {
+    walkFolders_(it.next(), callback);
+  }
+}
