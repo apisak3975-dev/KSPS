@@ -1,6 +1,6 @@
 /**
  * KSPS Gallery API Proxy
- * Set GAS_WEBAPP_URL to the existing Apps Script /exec URL.
+ * Cloudflare Worker: set GAS_WEBAPP_URL to the existing Apps Script /exec URL.
  */
 const ALLOWED_ORIGINS = new Set([
   "https://apisak3975-dev.github.io"
@@ -9,9 +9,9 @@ const ALLOWED_ORIGINS = new Set([
 export default {
   async fetch(request, env) {
     const origin = request.headers.get("Origin") || "";
-    const allowed = ALLOWED_ORIGINS.has(origin);
+    const originAllowed = ALLOWED_ORIGINS.has(origin);
     const corsHeaders = {
-      "Access-Control-Allow-Origin": allowed ? origin : "https://apisak3975-dev.github.io",
+      "Access-Control-Allow-Origin": originAllowed ? origin : "https://apisak3975-dev.github.io",
       "Access-Control-Allow-Methods": "POST, OPTIONS, GET",
       "Access-Control-Allow-Headers": "Content-Type",
       "Access-Control-Max-Age": "86400",
@@ -30,7 +30,7 @@ export default {
       }, { headers: corsHeaders });
     }
 
-    if (!allowed) {
+    if (!originAllowed) {
       return Response.json({ ok: false, error: "Origin not allowed" }, {
         status: 403, headers: corsHeaders
       });
@@ -56,8 +56,8 @@ export default {
         });
       }
 
-      // Apps Script ContentService returns a 302 to script.googleusercontent.com.
-      // Follow it here, on the server side, and return the final JSON to the browser.
+      // Apps Script ContentService redirects after handling the POST.
+      // Follow the redirect server-side so the browser never contacts Google directly.
       const upstream = await fetch(env.GAS_WEBAPP_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -65,15 +65,15 @@ export default {
         redirect: "follow"
       });
 
-      const text = await upstream.text();
+      const rawResponse = await upstream.text();
       let payload;
       try {
-        payload = JSON.parse(text);
+        payload = JSON.parse(rawResponse);
       } catch {
         payload = {
           ok: false,
           error: "Apps Script returned a non-JSON response",
-          detail: text.slice(0, 500)
+          detail: rawResponse.slice(0, 500)
         };
       }
 
@@ -85,7 +85,7 @@ export default {
       return Response.json({
         ok: false,
         error: "Could not reach Apps Script",
-        detail: String(error && error.message || error)
+        detail: String((error && error.message) || error)
       }, { status: 502, headers: corsHeaders });
     }
   }
